@@ -99,7 +99,13 @@ def scan_category(session, start_url):
         response = session.get(url, timeout=30)
         response.raise_for_status()
         products, next_urls = parse_listing(response.text)
-        found.update(products)
+        for product_url, product in products.items():
+            name = product["name"].lower()
+            if "/p/beanies/" in start_url or any(term in name for term in (
+                "crossbody", "waist bag", "bum bag", "belt bag", "sling",
+                "shoulder bag", "messenger bag", "pouch", "phone carrier"
+            )):
+                found[product_url] = product
         for next_url in next_urls:
             if next_url not in visited and next_url not in pending:
                 pending.append(next_url)
