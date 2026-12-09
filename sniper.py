@@ -1,136 +1,147 @@
-import time
-import random
+import json
 import os
-os.environ["WEBHOOK"] = "https://discord.com/api/webhooks/1486039811587309638/hLiI_t-MFTcAOEuYfBxZxza_0Jz-WFkubbig-iflHMnUV3t_Sbye5OnYTyQuuvuFGd9z"
-os.environ["LOG_WEBHOOK"] = "https://discord.com/api/webhooks/1486048915898892440/VXET1HDlbW0wm68hc-urA_Pr_1zn3XGyjkdyzCdBGvm1_l1mTtdj_vyX9W6kc12VRtec"
+import re
+import sys
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
 import requests
-from threading import Thread
-from playwright.sync_api import sync_playwright
-from datetime import datetime
+from bs4 import BeautifulSoup
 
-# Load webhooks from GitHub Secrets
-WEBHOOK = os.environ["WEBHOOK"]          # main restock notifications
-LOG_WEBHOOK = os.environ.get("LOG_WEBHOOK") # optional live log channel
-
-# Products to monitor
-PRODUCTS = [
-    {
-        "url": "https://www.jdsports.co.uk/product/blue-technicals-quartz-tracksuit/19705743/",
-        "name": "Technicals Tracksuit"
-    },
-    {
-        "url": "https://www.jdsports.co.uk/product/blue-technicals-quartz-tracksuit/19714017/",
-        "name": "North Face Hoodie"
-    }
+BASE = "https://www.jdsports.co.uk"
+CATEGORY_URLS = [
+    f"{BASE}/p/bags/",
+    f"{BASE}/p/beanies/",
 ]
+MAX_PRICE = 10.00
+HEAVY_DISCOUNT_PERCENT = 40
+STATE_FILE = Path("seen_deals.json")
+WEBHOOK = os.environ.get("JD_DISCORD_WEBHOOK", "").strip()
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    "Accept-Language": "en-GB,en;q=0.9",
+}
+PRICE_RE = re.compile(r"£\s*([0-9]+(?:\.[0-9]{1,2})?)")
+OLD_PRICE_RE = re.compile(r"(?:was|from)\s*£\s*([0-9]+(?:\.[0-9]{1,2})?)", re.I)
+NOW_PRICE_RE = re.compile(r"(?:now|now only)\s*£\s*([0-9]+(?:\.[0-9]{1,2})?)", re.I)
 
-seen = set()
 
-# ------------------------
-# Discord helper functions
-# ------------------------
-def send(msg):
-    """Send restock alert"""
+def load_seen():
     try:
-        requests.post(WEBHOOK, json={"content": msg}, timeout=10)
-    except:
-        print("Restock webhook fail")
+        return set(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return set()
 
-def log(msg):
-    """Send console/log messages to Discord log channel and print locally"""
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    full_msg = f"[{ts}] {msg}"
-    print(full_msg)
-    if LOG_WEBHOOK:
+
+def save_seen(seen):
+    STATE_FILE.write_text(json.dumps(sorted(seen), indent=2), encoding="utf-8")
+
+
+def prices_from_text(text):
+    old_match = OLD_PRICE_RE.search(text)
+    now_match = NOW_PRICE_RE.search(text)
+    all_prices = [float(x) for x in PRICE_RE.findall(text)]
+    current = float(now_match.group(1)) if now_match else (all_prices[-1] if all_prices else None)
+    previous = float(old_match.group(1)) if old_match else None
+    return current, previous
+
+
+def product_card_text(anchor):
+    node = anchor
+    for _ in range(6):
+        if node.parent is None:
+            break
+        node = node.parent
+        text = node.get_text(" ", strip=True)
+        if "£" in text and len(text) < 1500:
+            return text
+    return anchor.get_text(" ", strip=True)
+
+
+def parse_listing(html):
+    soup = BeautifulSoup(html, "html.parser")
+    products = {}
+    for anchor in soup.select('a[href*="/product/"]'):
+        href = anchor.get("href", "")
+        if "/product/" not in href:
+            continue
+        url = urljoin(BASE, href.split("?")[0])
+        name = anchor.get_text(" ", strip=True) or anchor.get("aria-label", "").strip()
+        if not name:
+            continue
+        current, previous = prices_from_text(product_card_text(anchor))
+        if current is None:
+            continue
+        discount = round((previous - current) / previous * 100) if previous and previous > current else 0
+        if current <= MAX_PRICE or discount >= HEAVY_DISCOUNT_PERCENT:
+            products[url] = {
+                "name": name, "url": url, "price": current,
+                "previous": previous, "discount": discount,
+            }
+    next_urls = []
+    for anchor in soup.select('a[href*="from="]'):
+        next_url = urljoin(BASE, anchor.get("href", ""))
+        if urlparse(next_url).netloc.endswith("jdsports.co.uk"):
+            next_urls.append(next_url)
+    return products, next_urls
+
+
+def scan_category(session, start_url):
+    pending = [start_url]
+    visited = set()
+    found = {}
+    # Follow JD's product-list pagination links, with a safety cap.
+    while pending and len(visited) < 10:
+        url = pending.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+        response = session.get(url, timeout=30)
+        response.raise_for_status()
+        products, next_urls = parse_listing(response.text)
+        found.update(products)
+        for next_url in next_urls:
+            if next_url not in visited and next_url not in pending:
+                pending.append(next_url)
+    return found
+
+
+def send_alert(session, deal):
+    old_price = deal["previous"]
+    saving = f" (was £{old_price:.2f}, {deal['discount']}% off)" if old_price and deal["discount"] else ""
+    message = f"🔥 **JD Deal Hunter**\n**{deal['name']}**\n£{deal['price']:.2f}{saving}\n{deal['url']}"
+    if not WEBHOOK:
+        print("JD_DISCORD_WEBHOOK is not set; alert printed instead of sent:")
+        print(message)
+        return
+    response = session.post(WEBHOOK, json={"content": message}, timeout=20)
+    response.raise_for_status()
+
+
+def main():
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    seen = load_seen()
+    found_count = 0
+
+    for category_url in CATEGORY_URLS:
+        print(f"Checking {category_url}")
         try:
-            requests.post(LOG_WEBHOOK, json={"content": full_msg}, timeout=10)
-        except:
-            print("Log webhook fail")
+            deals = scan_category(session, category_url)
+        except requests.RequestException as exc:
+            print(f"Failed to scan {category_url}: {exc}", file=sys.stderr)
+            continue
 
-# ------------------------
-# Notify bot active
-# ------------------------
-log(f"🚀 JD Sniper is now ACTIVE! Monitoring {len(PRODUCTS)} products.")
+        for url, deal in deals.items():
+            found_count += 1
+            if url not in seen:
+                send_alert(session, deal)
+                print(f"NEW DEAL: {deal['name']} £{deal['price']:.2f} — {url}")
+                seen.add(url)
 
-# ------------------------
-# Helper to detect sizes
-# ------------------------
-def get_sizes(page):
-    sizes = ["M"]
-    buttons = page.locator("button")
-    for i in range(buttons.count()):
-        txt = buttons.nth(i).inner_text().strip()
-        # simple heuristic: size usually short, contains number/letter
-        if len(txt) <= 4 and any(c.isdigit() or c.isalpha() for c in txt):
-            sizes.append(txt)
-    return list(set(sizes))
+    save_seen(seen)
+    print(f"Scan complete: {found_count} qualifying listings. Alert history saved.")
 
-# ------------------------
-# Sniper function per product
-# ------------------------
-def sniper(browser, product):
-    url = product["url"]
-    name = product["name"]
 
-    context = browser.new_context()
-    page = context.new_page()
-
-    log(f"🚀 Sniping {name}")
-
-    while True:
-        try:
-            page.goto(url, timeout=60000)
-            page.wait_for_timeout(3500)
-
-            sizes = get_sizes(page)
-            for size in sizes:
-                key = f"{url}_{size}"
-                try:
-                    btn = page.locator("button", has_text=size).first
-                    if btn.is_visible() and btn.is_enabled():
-                        # click size
-                        btn.click()
-                        page.wait_for_timeout(600)
-                        # click add to bag
-                        add = page.locator("button:has-text('Add to Bag')")
-                        add.click(timeout=4000)
-                        # wait for confirmation
-                        page.wait_for_selector("text=Added to Bag", timeout=4000)
-
-                        if key not in seen:
-                            send(f"🔥 JD RESTOCK\n{name}\nSize {size}\n{url}")
-                            log(f"COPPABLE: {name} Size {size}")
-                            seen.add(key)
-
-                        # remove item from cart
-                        page.goto("https://www.jdsports.co.uk/cart/")
-                        page.wait_for_timeout(2000)
-                        rem = page.locator("button:has-text('Remove')")
-                        if rem.count() > 0:
-                            rem.first.click()
-                        page.wait_for_timeout(1500)
-                    else:
-                        if key in seen:
-                            seen.remove(key)
-                except Exception as e:
-                    log(f"Error checking size {size} for {name}: {e}")
-
-            # random delay between refreshes
-            time.sleep(18 + random.randint(0, 6))
-
-        except Exception as e:
-            log(f"Error loading product {name}: {e}")
-            time.sleep(10)
-
-# ------------------------
-# Main execution
-# ------------------------
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    threads = []
-    for product in PRODUCTS:
-        t = Thread(target=sniper, args=(browser, product))
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
+if __name__ == "__main__":
+    main()
